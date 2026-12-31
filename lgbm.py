@@ -36,6 +36,7 @@ pm = df.groupby("station")["PM2.5"]
 ahead_max = pm.transform(lambda s: s[::-1].rolling(24, min_periods=1).max()[::-1].shift(-1))
 ahead_seen = pm.transform(lambda s: s[::-1].rolling(24, min_periods=1).count()[::-1].shift(-1))
 df["target"] = (ahead_max > 150).astype(int)
+full = df.copy()  # every hour, for the app
 df = df[(ahead_max > 150) | (ahead_seen >= 20)]
 
 # Training stops a day early so its targets don't reach into validation
@@ -100,3 +101,38 @@ for station, rows in warned.groupby("station"):
     leads.extend((spikes[np.searchsorted(spikes, times, side="right")] - times)
                  / np.timedelta64(1, "h"))
 print(f"Median warning time: {np.median(leads):.0f} hours")
+
+# Export the model and the test year for Node
+import json
+import os
+
+import onnxruntime as ort
+from onnxmltools import convert_lightgbm
+from onnxmltools.convert.common.data_types import FloatTensorType
+
+os.makedirs("server/model", exist_ok=True)
+onnx_model = convert_lightgbm(
+    model, zipmap=False,
+    initial_types=[("input", FloatTensorType([None, len(features)]))])
+with open("server/model/model.onnx", "wb") as f:
+    f.write(onnx_model.SerializeToString())
+
+replay = full[full["time"] >= "2016-03-01"]
+table = replay[features].to_numpy(np.float32)  # sorted by station, then hour
+table.tofile("server/model/replay.bin")
+
+with open("server/model/meta.json", "w") as f:
+    json.dump({
+        "features": features,
+        "stations": sorted(replay["station"].unique().tolist()),
+        "hours": int(replay.groupby("station").size().iloc[0]),
+        "start": "2016-03-01T00:00:00Z",  # local Beijing time, treated as UTC
+        "threshold": float(threshold),
+    }, f)
+
+session = ort.InferenceSession("server/model/model.onnx")
+sample = table[::100]
+onnx_p = session.run(None, {"input": sample})[1][:, 1]
+difference = np.abs(onnx_p - model.predict_proba(pd.DataFrame(sample, columns=features))[:, 1])
+print("\nONNX CHECK: largest", difference.max(), " average", difference.mean())
+print("Rows exported:", len(table))
