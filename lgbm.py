@@ -67,3 +67,36 @@ for name, mask, base_precision in [("All hours", valid["target"] >= 0, 0.619),
     print(f"  Average precision: {average_precision_score(truth, p):.3f}")
 
 model.booster_.save_model("data/lgbm.txt")
+
+# Final test: March 2016 onwards, never used before
+test = df[df["time"] >= "2016-03-01"]
+p = model.predict_proba(test[features])[:, 1]
+
+raw = pd.concat([pd.read_csv(f) for f in sorted(Path("data").glob("PRSA_Data_*.csv"))])
+raw["time"] = pd.to_datetime(raw[["year", "month", "day", "hour"]])
+raw = raw.sort_values(["station", "time"])
+past = raw.groupby("station")["PM2.5"].rolling(24, min_periods=1).max()
+raw["past_max"] = past.reset_index(level=0, drop=True).to_numpy()
+past_max = test[["station", "time"]].merge(
+    raw[["station", "time", "past_max"]], how="left")["past_max"].to_numpy()
+
+truth = test["target"].to_numpy() == 1
+calm = (test["PM2.5"] <= 150).to_numpy()
+print("\nFINAL TEST")
+for group, mask in [("All hours", truth | ~truth), ("Calm now", calm)]:
+    for name, alarm in [("Baseline", past_max > 150), ("LightGBM", p >= threshold)]:
+        hits = (alarm & truth & mask).sum()
+        print(f"{group:<10}{name:<10} caught {hits / (truth & mask).sum():.1%}"
+              f"  correct {hits / (alarm & mask).sum():.1%}")
+    print(f"{group:<10}LightGBM average precision "
+          f"{average_precision_score(truth[mask], p[mask]):.3f}")
+
+# How early are the correct calm-hour alarms?
+leads = []
+warned = test[(p >= threshold) & calm & truth]
+for station, rows in warned.groupby("station"):
+    spikes = raw.loc[(raw["station"] == station) & (raw["PM2.5"] > 150), "time"].to_numpy()
+    times = rows["time"].to_numpy()
+    leads.extend((spikes[np.searchsorted(spikes, times, side="right")] - times)
+                 / np.timedelta64(1, "h"))
+print(f"Median warning time: {np.median(leads):.0f} hours")
