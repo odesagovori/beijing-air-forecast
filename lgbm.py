@@ -1,0 +1,69 @@
+from pathlib import Path
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+from sklearn.metrics import average_precision_score, precision_recall_curve
+
+df = pd.concat([pd.read_csv(f) for f in sorted(Path("data").glob("PRSA_Data_*.csv"))])
+df["time"] = pd.to_datetime(df[["year", "month", "day", "hour"]])
+df = df.sort_values(["station", "time"]).reset_index(drop=True)
+by_station = df.groupby("station")
+
+# Clues from the past and present only
+features = ["PM2.5", "PM10", "SO2", "NO2", "CO", "O3",
+            "TEMP", "PRES", "DEWP", "RAIN", "WSPM", "hour", "month"]
+for column in ["PM2.5", "PRES", "DEWP", "WSPM", "TEMP"]:
+    for lag in [1, 3, 6, 24]:
+        df[f"{column}_change{lag}"] = df[column] - by_station[column].shift(lag)
+        features.append(f"{column}_change{lag}")
+for column in ["PM2.5", "WSPM", "RAIN"]:
+    for hours in [6, 24, 72]:
+        rolling = by_station[column].rolling(hours, min_periods=1)
+        df[f"{column}_mean{hours}"] = rolling.mean().reset_index(level=0, drop=True)
+        df[f"{column}_max{hours}"] = rolling.max().reset_index(level=0, drop=True)
+        features += [f"{column}_mean{hours}", f"{column}_max{hours}"]
+
+# Wind direction as a point on a compass circle
+compass = "N NNE NE ENE E ESE SE SSE S SSW SW WSW W WNW NW NNW".split()
+angle = df["wd"].map({d: i * 2 * np.pi / 16 for i, d in enumerate(compass)})
+df["wind_sin"], df["wind_cos"] = np.sin(angle), np.cos(angle)
+df["station_code"] = df["station"].astype("category").cat.codes
+features += ["wind_sin", "wind_cos", "station_code"]
+
+# Same target and filtering as the baseline
+pm = df.groupby("station")["PM2.5"]
+ahead_max = pm.transform(lambda s: s[::-1].rolling(24, min_periods=1).max()[::-1].shift(-1))
+ahead_seen = pm.transform(lambda s: s[::-1].rolling(24, min_periods=1).count()[::-1].shift(-1))
+df["target"] = (ahead_max > 150).astype(int)
+df = df[(ahead_max > 150) | (ahead_seen >= 20)]
+
+# Training stops a day early so its targets don't reach into validation
+train = df[df["time"] < "2015-02-28"]
+valid = df[(df["time"] >= "2015-03-01") & (df["time"] < "2016-02-28")]
+
+model = lgb.LGBMClassifier(n_estimators=2000, learning_rate=0.02, num_leaves=31,
+                           min_child_samples=500, verbose=-1)
+model.fit(train[features], train["target"], eval_set=[(valid[features], valid["target"])],
+          eval_metric="binary_logloss", callbacks=[lgb.early_stopping(100)])
+probability = pd.Series(model.predict_proba(valid[features])[:, 1], index=valid.index)
+
+# One alarm threshold, chosen on the validation year
+precision, recall, thresholds = precision_recall_curve(valid["target"], probability)
+f1 = 2 * precision * recall / np.maximum(precision + recall, 1e-9)
+threshold = thresholds[f1[:-1].argmax()]
+print(f"\nAlarm threshold: {threshold:.2f}")
+
+calm = valid["PM2.5"] <= 150
+for name, mask, base_precision in [("All hours", valid["target"] >= 0, 0.619),
+                                   ("Calm now (early warning)", calm, 0.369)]:
+    truth, p = valid.loc[mask, "target"], probability[mask]
+    alarm = p >= threshold
+    pr, rc, _ = precision_recall_curve(truth, p)
+    print(f"\n{name}")
+    print(f"  Spikes caught (recall):     {(alarm & (truth == 1)).sum() / truth.sum():.1%}")
+    print(f"  Alarms correct (precision): {(alarm & (truth == 1)).sum() / alarm.sum():.1%}")
+    print(f"  Caught at baseline's precision: {rc[pr >= base_precision].max():.1%}")
+    print(f"  Average precision: {average_precision_score(truth, p):.3f}")
+
+model.booster_.save_model("data/lgbm.txt")
